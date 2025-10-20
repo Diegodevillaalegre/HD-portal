@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>IC-Analytics Web</title>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.19.3/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.13/dayjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.13/plugin/customParseFormat.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css"/>
+<style>
+:root { --spacing: 0.75rem; }
+header { margin-bottom: var(--spacing); }
+.grid { display: grid; gap: var(--spacing); grid-template-columns: repeat(12, 1fr); }
+.card { border: 1px solid #ddd; border-radius: 12px; padding: var(--spacing); background: #fff; }
+.col-12 { grid-column: span 12; } .col-6 { grid-column: span 6; } .col-4 { grid-column: span 4; } .col-3 { grid-column: span 3; }
+table { font-size: 0.9rem; }
+.badge { padding: 0.1rem 0.5rem; border-radius: 10px; border: 1px solid #bbb; }
+#status { margin: 0.5rem 0; padding: 0.5rem; border-radius: 8px; }
+#status.ok { background: #e8f5e9; border: 1px solid #81c784; }
+#status.err { background: #ffebee; border: 1px solid #e57373; }
+@media print { nav, #controls, .no-print { display: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <nav class="container-fluid">
+    <ul><li><strong>IC-Analytics Web</strong></li></ul>
+    <ul>
+      <li><button id="btnPrint" class="secondary">Imprimir informe</button></li>
+      <li><button id="btnExport" class="secondary">Exportar Excel</button></li>
+    </ul>
+  </nav>
+</header>
+
+<main class="container">
+  <div id="controls" class="card">
+    <div class="grid">
+      <div class="col-12">
+        <label for="fileInput">Cargar Excel (.xlsx)</label>
+        <input type="file" id="fileInput" accept=".xlsx"/>
+        <div id="status" class="err">Sin datos cargados.</div>
+      </div>
+      <div class="col-12">
+        <details>
+          <summary>Especificación mínima</summary>
+          <small>
+            Columnas requeridas: <code>ic</code>, <code>solicitante</code>, <code>destino</code>.
+            <br/>Columna <code>proyecto</code> es opcional: si no existe se usa <code>destino</code> como proyecto.
+            <br/>Fechas: al menos una columna que termine en <code>_fecha</code> o <code>fecha_solicitud</code>.
+          </small>
+        </details>
+      </div>
+      <div class="col-12">
+        <label for="filterTipo">Ver sección</label>
+        <select id="filterTipo"><option value="MEDICO">MÉDICOS</option><option value="ENFERMERIA">ENFERMERÍA</option></select>
+      </div>
+    </div>
+  </div>
+
+  <section id="dashboards" class="grid">
+    <div class="col-12 card">
+      <h3>1. Interconsultas por proyecto</h3>
+      <div class="grid">
+        <div class="col-6"><h5>Por mes</h5><div id="chartProyectoMes"></div></div>
+        <div class="col-6"><h5>Por año</h5><div id="chartProyectoAnio"></div></div>
+        <div class="col-12"><h5>Variación % YoY por proyecto</h5><div id="chartYoY"></div></div>
+      </div>
+    </div>
+    <div class="col-12 card">
+      <h3>2. Rendimiento por médico</h3>
+      <div class="grid">
+        <div class="col-6"><h5>IC por mes</h5><div id="chartMedicoMes"></div></div>
+        <div class="col-6"><h5>IC por año</h5><div id="chartMedicoAnio"></div></div>
+        <div class="col-12"><h5>Promedios por médico</h5><div id="tablePromedios"></div></div>
+      </div>
+    </div>
+    <div class="col-12 card">
+      <h3>3. Tiempos respuesta → cierre</h3>
+      <div class="grid">
+        <div class="col-6"><h5>Promedio mensual (días)</h5><div id="chartTiempoMes"></div></div>
+        <div class="col-6"><h5>Promedio anual (días)</h5><div id="chartTiempoAnio"></div></div>
+        <div class="col-12"><h5>Ranking por médico (menor es mejor)</h5><div id="chartRanking"></div></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+dayjs.extend(dayjs_plugin_customParseFormat);
+const ENF_KEYS = new Set([
+  "16269895-8","13576107-9","11744574-7","18176616-6",
+  "MARIA AMANDA VICTORIA LETELIER QUEZADA".normalize("NFD").replace(/[\u0300-\u036f]/g,""),
+  "BERNARDA DE LAS ROSAS AEDO ORELLANA",
+  "PAOLA ALEJANDRA VALDEBENITO MOYA",
+  "SEBASTIAN RONALDO ABRAHAM CARRASCO"
+]);
+function unaccentUpper(s){ return (s||"").toString().normalize("NFD").replace(/[\u0300-\u036f]/g,"").toUpperCase().trim(); }
+function setStatus(ok, msg){
+  const el = document.getElementById("status");
+  el.className = ok ? "ok" : "err";
+  el.textContent = msg;
+}
+function parseDateFlex(s){
+  if(s===null || s===undefined) return null;
+  const t = String(s).trim();
+  if(!t) return null;
+  const fmts = ["DD/MM/YYYY HH:mm","DD/MM/YYYY","YYYY-MM-DD HH:mm:ss","YYYY-MM-DD"];
+  for(const f of fmts){ const d = dayjs(t, f, true); if(d.isValid()) return d.toDate(); }
+  const d2 = new Date(t); return isNaN(d2.getTime()) ? null : d2;
+}
+function normalizeRows(rows){
+  if(!rows.length) throw new Error("El archivo no contiene filas.");
+  const headers = Object.keys(rows[0]||{}).map(h=>h.toLowerCase());
+  const idx = (name)=> headers.indexOf(name);
+  const must = ["ic","solicitante","destino"];
+  const missing = must.filter(k=>idx(k)===-1);
+  if(missing.length) throw new Error("Faltan columnas requeridas: " + missing.join(", "));
+  const hasProyecto = idx("proyecto")!==-1;
+  const fechaCols = headers.map((h,i)=>({h, i})).filter(o=>o.h.endsWith("_fecha") || o.h==="fecha_solicitud").map(o=>o.i);
+  if(!fechaCols.length) throw new Error("No se detectaron columnas de fecha (_fecha o fecha_solicitud).");
+  const out = rows.map(r => {
+    const o = {}; for(const k in r){ o[k.toLowerCase()] = r[k]; }
+    // Proyecto por fallback
+    if(!hasProyecto) o["proyecto"] = o["destino"];
+    // Fechas
+    const fechas = fechaCols.map(ci=>parseDateFlex(r[Object.keys(r)[ci]])).filter(x=>x);
+    const fecha_creacion = fechas.length ? new Date(Math.min.apply(null, fechas)) : null;
+    const cand_resp_idx = Object.keys(o).filter(c=>c.endsWith("_fecha")||c==="fecha_solicitud").filter(c=>/(tratante|resol|respuesta)/i.test(c));
+    const respDates = cand_resp_idx.map(c=>parseDateFlex(o[c])).filter(x=>x);
+    const fecha_respuesta = respDates.length? new Date(Math.min.apply(null, respDates)) : null;
+    const cand_cierre_idx = Object.keys(o).filter(c=>c.endsWith("_fecha")||c==="fecha_solicitud").filter(c=>/(alta|resol|cierre|egreso)/i.test(c));
+    let fecha_cierre = null;
+    const cierreDates = (cand_cierre_idx.length? cand_cierre_idx: Object.keys(o).filter(c=>c.endsWith("_fecha")||c==="fecha_solicitud")).map(c=>parseDateFlex(o[c])).filter(x=>x);
+    if(cierreDates.length) fecha_cierre = new Date(Math.max.apply(null, cierreDates));
+    const anio = fecha_creacion? fecha_creacion.getFullYear() : null;
+    const mes = fecha_creacion? dayjs(fecha_creacion).format("YYYY-MM") : null;
+    const lead_time = (fecha_cierre && fecha_creacion) ? Math.round((fecha_cierre - fecha_creacion)/86400000) : null;
+    const resp_a_cierre = (fecha_cierre && fecha_respuesta) ? Math.round((fecha_cierre - fecha_respuesta)/86400000) : null;
+    const solicitante_norm = unaccentUpper(o["solicitante"]);
+    const es_enfermeria = Array.from(ENF_KEYS).some(k => solicitante_norm.includes(unaccentUpper(k)));
+    const tipo_solicitante = es_enfermeria ? "ENFERMERIA" : "MEDICO";
+    return {
+      ic: o["ic"], solicitante: o["solicitante"], destino: o["destino"], proyecto: o["proyecto"],
+      fecha_creacion, fecha_respuesta, fecha_cierre, anio, mes,
+      celula: o["destino"] || null, abierta: !fecha_cierre,
+      lead_time_dias: lead_time, resp_a_cierre_dias: resp_a_cierre,
+      solicitante_norm, es_enfermeria, tipo_solicitante
+    };
+  });
+  return out;
+}
+function groupCounts(arr, keys, valueKey){
+  const map = new Map();
+  for(const row of arr){
+    if(keys.some(k=>row[k]==null || row[k]==="")) continue;
+    const k = keys.map(k=>row[k]).join("|");
+    const curr = map.get(k) || new Set();
+    curr.add(row[valueKey]);
+    map.set(k, curr);
+  }
+  const out = [];
+  for(const [k,setv] of map.entries()){
+    const parts = k.split("|");
+    const obj = {}; keys.forEach((kk,i)=>obj[kk]=parts[i]);
+    obj.ic_unicas = setv.size; out.push(obj);
+  }
+  return out;
+}
+function pctChangeByGroup(rows, groupKey, timeKey, valueKey){
+  const byGroup = new Map();
+  for(const r of rows){ const g = r[groupKey]; if(g==null) continue; if(!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(r); }
+  const out = [];
+  for(const [g, arr] of byGroup.entries()){
+    arr.sort((a,b)=>a[timeKey]-b[timeKey]); let prev = null;
+    for(const r of arr){ const v = r[valueKey]; const pct = prev!=null && prev!==0 ? ((v - prev)/prev)*100 : null; out.push({[groupKey]: g, [timeKey]: r[timeKey], ic_unicas: v, pct_yoy: pct}); prev = v; }
+  }
+  return out;
+}
+function averageByGroup(rows, groupKey, valueKey){
+  const m = new Map();
+  for(const r of rows){ const g = r[groupKey]; const v = r[valueKey]; if(g==null || v==null) continue; const a = m.get(g) || {sum:0, n:0}; a.sum += v; a.n += 1; m.set(g,a); }
+  return Array.from(m, ([k,{sum,n}]) => ({[groupKey]:k, ["prom_"+valueKey]: sum/n}));
+}
+function toTable(containerId, data, columns){
+  const el = document.getElementById(containerId); el.innerHTML = "";
+  const table = document.createElement("table"); const thead = document.createElement("thead"); const trh = document.createElement("tr");
+  for(const c of columns){ const th = document.createElement("th"); th.textContent = c.header; trh.appendChild(th); }
+  thead.appendChild(trh); table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for(const row of data){ const tr = document.createElement("tr"); for(const c of columns){ const td = document.createElement("td"); const v = row[c.key]; td.textContent = (typeof v === "number") ? (Number.isInteger(v)? v : v.toFixed(2)) : (v ?? ""); tr.appendChild(td); } tbody.appendChild(tr); }
+  table.appendChild(tbody); el.appendChild(table);
+}
+function barChart(containerId, traces, layoutTitle, xTitle, yTitle){
+  const layout = { title: layoutTitle, xaxis: {title: xTitle}, yaxis: {title: yTitle}, margin: {t:40} };
+  Plotly.newPlot(containerId, traces, layout, {responsive:true, displaylogo:false});
+}
+let DATA = []; let BLOQUES = {};
+function recomputeAndRender(tipo){
+  const sub = DATA.filter(r=>r.tipo_solicitante===tipo);
+  if(!sub.length){ ["chartProyectoMes","chartProyectoAnio","chartYoY","chartMedicoMes","chartMedicoAnio","tablePromedios","chartTiempoMes","chartTiempoAnio","chartRanking"].forEach(id=>{ const el=document.getElementById(id); if(el) el.innerHTML=""; }); setStatus(false, "No hay filas para " + tipo + "."); return; }
+  // Proyecto por mes/año
+  const proyMes = groupCounts(sub, ["proyecto","celula","mes"], "ic");
+  const proyAnio = groupCounts(sub, ["proyecto","celula","anio"], "ic");
+  const meses = Array.from(new Set(proyMes.map(r=>r.mes))).sort();
+  const proyectos = Array.from(new Set(proyMes.map(r=>r.proyecto))).sort();
+  const tracesMes = proyectos.map(p => ({type: "bar", name: p, x: meses, y: meses.map(m => proyMes.filter(r=>r.proyecto===p && r.mes===m).reduce((a,b)=>a+b.ic_unicas,0)) }));
+  barChart("chartProyectoMes", tracesMes, "IC por proyecto y mes", "Mes", "IC únicas");
+  const anios = Array.from(new Set(proyAnio.map(r=>r.anio))).sort((a,b)=>a-b);
+  const tracesAnio = proyectos.map(p => ({type: "bar", name: p, x: anios, y: anios.map(y => proyAnio.filter(r=>r.proyecto===p && r.anio==y).reduce((a,b)=>a+b.ic_unicas,0)) }));
+  barChart("chartProyectoAnio", tracesAnio, "IC por proyecto y año", "Año", "IC únicas");
+  const byProjYear = []; for(const p of proyectos){ for(const y of anios){ const v = proyAnio.filter(r=>r.proyecto===p && r.anio==y).reduce((a,b)=>a+b.ic_unicas,0); if(v!=null) byProjYear.push({proyecto:p, anio:Number(y), ic_unicas:v}); } }
+  const yoy = pctChangeByGroup(byProjYear, "proyecto", "anio", "ic_unicas");
+  const tracesYoY = proyectos.map(p => ({type: "scatter", mode: "lines+markers", name: p, x: anios, y: anios.map(y => { const row = yoy.find(r=>r.proyecto===p && r.anio==y); return row? row.pct_yoy : null; }) }));
+  barChart("chartYoY", tracesYoY, "Variación YoY por proyecto", "Año", "%");
+  // Rendimiento por médico
+  const medMes = groupCounts(sub, ["solicitante","mes"], "ic");
+  const medAnio = groupCounts(sub, ["solicitante","anio"], "ic");
+  const totalesPorMedico = medAnio.reduce((m,r)=>{ m[r.solicitante]=(m[r.solicitante]||0)+r.ic_unicas; return m; }, {});
+  const topMedicos = Object.entries(totalesPorMedico).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([k])=>k);
+  const tracesMedMes = topMedicos.map(med => ({type: "scatter", mode: "lines+markers", name: med, x: meses, y: meses.map(mm => medMes.filter(r=>r.solicitante===med && r.mes===mm).reduce((a,b)=>a+b.ic_unicas,0)) }));
+  barChart("chartMedicoMes", tracesMedMes, "IC por médico (Top 10) - Mensual", "Mes", "IC únicas");
+  const tracesMedAnio = topMedicos.map(med => ({type: "bar", name: med, x: anios, y: anios.map(yy => medAnio.filter(r=>r.solicitante===med && r.anio==yy).reduce((a,b)=>a+b.ic_unicas,0)) }));
+  barChart("chartMedicoAnio", tracesMedAnio, "IC por médico (Top 10) - Anual", "Año", "IC únicas");
+  const promAnio = averageByGroup(medAnio.map(r=>({solicitante:r.solicitante, ic_unicas:r.ic_unicas})), "solicitante", "ic_unicas");
+  const promMes = averageByGroup(medMes.map(r=>({solicitante:r.solicitante, ic_unicas:r.ic_unicas})), "solicitante", "ic_unicas");
+  const promMapA = new Map(promAnio.map(r=>[r.solicitante, r["prom_ic_unicas"]])); const promMapM = new Map(promMes.map(r=>[r.solicitante, r["prom_ic_unicas"]]));
+  const unionMed = Array.from(new Set([].concat(promAnio.map(r=>r.solicitante), promMes.map(r=>r.solicitante))));
+  const tablaProm = unionMed.map(n => ({ solicitante: n, prom_ic_anual: promMapA.get(n) || 0, prom_ic_mensual: promMapM.get(n) || 0 })).sort((a,b)=>b.prom_ic_anual - a.prom_ic_anual);
+  toTable("tablePromedios", tablaProm, [{header:"Médico", key:"solicitante"},{header:"Prom. anual", key:"prom_ic_anual"},{header:"Prom. mensual", key:"prom_ic_mensual"}]);
+  // Tiempos respuesta -> cierre
+  const valid = sub.filter(r=>r.resp_a_cierre_dias!=null);
+  const tMesMap = new Map(); for(const r of valid){ if(!r.mes) continue; const a=tMesMap.get(r.mes)||{sum:0,n:0}; a.sum+=r.resp_a_cierre_dias; a.n++; tMesMap.set(r.mes,a); }
+  const tMesX = Array.from(tMesMap.keys()).sort(); const tMesY = tMesX.map(k=>tMesMap.get(k).sum/tMesMap.get(k).n);
+  Plotly.newPlot("chartTiempoMes", [{type:"scatter", mode:"lines+markers", x:tMesX, y:tMesY, name:"Promedio días"}], {title:"Respuesta→Cierre mensual", xaxis:{title:"Mes"}, yaxis:{title:"Días"}}, {responsive:true, displaylogo:false});
+  const tAnioMap = new Map(); for(const r of valid){ if(r.anio==null) continue; const a=tAnioMap.get(r.anio)||{sum:0,n:0}; a.sum+=r.resp_a_cierre_dias; a.n++; tAnioMap.set(r.anio,a); }
+  const tAnioX = Array.from(tAnioMap.keys()).sort((a,b)=>a-b); const tAnioY = tAnioX.map(k=>tAnioMap.get(k).sum/tAnioMap.get(k).n);
+  Plotly.newPlot("chartTiempoAnio", [{type:"bar", x:tAnioX, y:tAnioY, name:"Promedio días"}], {title:"Respuesta→Cierre anual", xaxis:{title:"Año"}, yaxis:{title:"Días"}}, {responsive:true, displaylogo:false});
+  const rankMap = new Map(); for(const r of valid){ const a = rankMap.get(r.solicitante)||{sum:0,n:0}; a.sum+=r.resp_a_cierre_dias; a.n++; rankMap.set(r.solicitante,a); }
+  const ranking = Array.from(rankMap, ([k,{sum,n}]) => ({solicitante:k, prom: sum/n})).sort((a,b)=>a.prom-b.prom).slice(0,20);
+  Plotly.newPlot("chartRanking", [{type:"bar", x: ranking.map(r=>r.prom), y: ranking.map(r=>r.solicitante), orientation:"h", name:"Días promedio"}], {title:"Ranking por médico (Top 20, menor es mejor)", xaxis:{title:"Días"}, yaxis:{title:"Médico"}}, {responsive:true, displaylogo:false});
+  BLOQUES[tipo] = {
+    proyecto_mes: proyMes, proyecto_anio: proyAnio, proyecto_yoy: yoy,
+    medico_mes: medMes, medico_anio: medAnio, medico_promedios: tablaProm,
+    tiempos_mes: tMesX.map((m,i)=>({mes:m, prom_resp_a_cierre_dias:tMesY[i]})),
+    tiempos_anio: tAnioX.map((a,i)=>({anio:a, prom_resp_a_cierre_dias:tAnioY[i]})),
+    ranking_medicos: ranking, detalle: sub
+  };
+  setStatus(true, "Filas cargadas para " + tipo + ": " + sub.length + ". Total normalizadas: " + DATA.length + ".");
+}
+function exportExcel(){
+  if(!DATA.length){ setStatus(false, "Cargue datos antes de exportar."); return; }
+  const wb = XLSX.utils.book_new(); const tipos = ["MEDICO","ENFERMERIA"];
+  for(const tipo of tipos){
+    const blk = BLOQUES[tipo]; if(!blk) continue;
+    const prefix = tipo==="MEDICO" ? "MED_" : "ENF_";
+    for(const [name,arr] of Object.entries(blk)){
+      const ws = XLSX.utils.json_to_sheet(arr); XLSX.utils.book_append_sheet(wb, ws, (prefix+name).slice(0,31));
+    }
+  }
+  const wsMeta = XLSX.utils.json_to_sheet([{informe:"IC-Analytics Web", generado_en: new Date().toISOString()}]);
+  XLSX.utils.book_append_sheet(wb, wsMeta, "Resumen");
+  XLSX.writeFile(wb, "IC_analytics_web.xlsx");
+}
+document.getElementById("btnExport").addEventListener("click", exportExcel);
+document.getElementById("btnPrint").addEventListener("click", ()=>window.print());
+document.getElementById("filterTipo").addEventListener("change", ev=>{ if(!DATA.length) return; recomputeAndRender(ev.target.value); });
+document.getElementById("fileInput").addEventListener("change", async (ev)=>{
+  setStatus(false, "Procesando archivo…");
+  try{
+    const file = ev.target.files[0]; if(!file){ setStatus(false, "Sin archivo."); return; }
+    const buf = await file.arrayBuffer(); const wb = XLSX.read(buf, {type:"array"});
+    let rows = [];
+    if(wb.SheetNames.includes("datos")){
+      rows = XLSX.utils.sheet_to_json(wb.Sheets["datos"], {defval:null});
+    }else if(wb.SheetNames.some(s=>s.toLowerCase().endsWith("_detalle"))){
+      const dets = wb.SheetNames.filter(s=>s.toLowerCase().endsWith("_detalle"));
+      for(const s of dets){ rows = rows.concat(XLSX.utils.sheet_to_json(wb.Sheets[s], {defval:null})); }
+    }else{
+      rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval:null});
+    }
+    const norm = normalizeRows(rows);
+    DATA = norm; document.getElementById("filterTipo").value = "MEDICO"; recomputeAndRender("MEDICO");
+  }catch(err){
+    console.error(err); setStatus(false, "Error: " + err.message);
+  }
+});
+</script>
+</body>
+</html>
